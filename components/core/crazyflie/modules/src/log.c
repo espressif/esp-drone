@@ -422,6 +422,24 @@ void logControlProcess()
   crtpSendPacket(&p);
 }
 
+/* Returns the timer of block slot i, creating it on first use.
+ *
+ * Each slot keeps its timer for the lifetime of the firmware. xTimerStop() and
+ * xTimerDelete() are only queued to the timer service task, so deleting a
+ * timer and then calling xTimerCreateStatic() on the same StaticTimer_t buffer
+ * (as happens when a block is deleted and a new block reuses the slot, e.g.
+ * after a log reset) can re-initialise the buffer while the timer service
+ * still has it linked in its lists, corrupting them (crash in uxListRemove()
+ * in the "Tmr Svc" task). */
+static xTimerHandle blockTimer(int i)
+{
+  if (logBlocks[i].timer == 0) {
+    logBlocks[i].timer = xTimerCreateStatic("logTimer", M2T(1000), pdTRUE,
+      &logBlocks[i], logBlockTimed, &logBlocks[i].timerBuffer);
+  }
+  return logBlocks[i].timer;
+}
+
 static int logCreateBlock(unsigned char id, struct ops_setting * settings, int len)
 {
   int i;
@@ -436,8 +454,7 @@ static int logCreateBlock(unsigned char id, struct ops_setting * settings, int l
     return ENOMEM;
 
   logBlocks[i].id = id;
-  logBlocks[i].timer = xTimerCreateStatic("logTimer", M2T(1000), pdTRUE,
-    &logBlocks[i], logBlockTimed, &logBlocks[i].timerBuffer);
+  logBlocks[i].timer = blockTimer(i);
   logBlocks[i].ops = NULL;
 
   if (logBlocks[i].timer == NULL)
@@ -465,8 +482,7 @@ static int logCreateBlockV2(unsigned char id, struct ops_setting_v2 * settings, 
     return ENOMEM;
 
   logBlocks[i].id = id;
-  logBlocks[i].timer = xTimerCreateStatic("logTimer", M2T(1000), pdTRUE,
-    &logBlocks[i], logBlockTimed, &logBlocks[i].timerBuffer);
+  logBlocks[i].timer = blockTimer(i);
   logBlocks[i].ops = NULL;
 
   if (logBlocks[i].timer == NULL)
@@ -643,11 +659,11 @@ static int logDeleteBlock(int id)
     opsFree(ops);
     ops = opsNext;
   }
+  logBlocks[i].ops = NULL;
 
   if (logBlocks[i].timer != 0) {
+    // Stop only: the slot keeps its timer, see blockTimer()
     xTimerStop(logBlocks[i].timer, portMAX_DELAY);
-    xTimerDelete(logBlocks[i].timer, portMAX_DELAY);
-    logBlocks[i].timer = 0;
   }
 
   logBlocks[i].id = BLOCK_ID_FREE;
@@ -718,11 +734,21 @@ static bool appendToPacket(CRTPPacket * pk, const void * data, size_t n) {
 void logRunBlock(void * arg)
 {
   struct log_block *blk = arg;
-  struct log_ops *ops = blk->ops;
+  struct log_ops *ops;
   static CRTPPacket pk;
   unsigned int timestamp;
 
   xSemaphoreTake(logLock, portMAX_DELAY);
+
+  /* Read the ops list only while holding logLock, and skip blocks that were
+   * deleted after this run was queued (e.g. by a log reset). Otherwise this can
+   * walk ops that logDeleteBlock() has already freed (variable == NULL) and
+   * crash in memcpy(). */
+  if (blk->id == BLOCK_ID_FREE || blk->ops == NULL) {
+    xSemaphoreGive(logLock);
+    return;
+  }
+  ops = blk->ops;
 
   timestamp = ((long long)xTaskGetTickCount())/portTICK_RATE_MS;
 
@@ -737,6 +763,9 @@ void logRunBlock(void * arg)
   {
     int valuei = 0;
     float valuef = 0;
+
+    if (ops->variable == NULL)  // Freed op, nothing valid to read
+      break;
 
     // FPU instructions must run on aligned data.
     // We first copy the data to an (aligned) local variable, before assigning it
