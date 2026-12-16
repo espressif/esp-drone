@@ -2,6 +2,7 @@
 ## ESP-Drone
 
 * [English Version](./README.md)
+* [日本語](./README_ja.md)
 
 [![Build project](https://github.com/espressif/esp-drone/actions/workflows/build_project.yml/badge.svg)](https://github.com/espressif/esp-drone/actions/workflows/build_project.yml)
 
