@@ -25,6 +25,9 @@
  * Implements HAL for sensors MPU9250 and LPS25H
  *
  * 2016.06.15: Initial version by Mike Hamer, http://mikehamer.info
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Take the sample rate and the filters from RATE_MAIN_LOOP
  */
 #include <math.h>
 
@@ -454,21 +457,21 @@ static bool sensorsDeviceInit(void)
 #elif defined(CONFIG_TARGET_ESP32_S2_DRONE_V1_2)
     // To low DLPF bandwidth might cause instability and decrease agility
     // but it works well for handling vibrations and unbalanced propellers
-    // Set output rate (1): 1000 / (1 + 0) = 1000Hz
-    mpu6050SetRate(0);
+    // Set output rate: 1000 / (1 + divider) = RATE_MAIN_LOOP
+    mpu6050SetRate(RATE_1000_HZ / RATE_MAIN_LOOP - 1);
     mpu6050SetDLPFMode(MPU6050_DLPF_BW_42);
     // Init second order filer for accelerometer
     for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&gyroLpf[i], 1000, GYRO_LPF_CUTOFF_FREQ);
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
+        lpf2pInit(&gyroLpf[i], RATE_MAIN_LOOP, GYRO_LPF_CUTOFF_FREQ);
+        lpf2pInit(&accLpf[i], RATE_MAIN_LOOP, ACCEL_LPF_CUTOFF_FREQ);
     }
 #else
-    mpu6050SetRate(0);
+    mpu6050SetRate(RATE_1000_HZ / RATE_MAIN_LOOP - 1);
     mpu6050SetDLPFMode(MPU6050_DLPF_BW_98);
     // Init second order filer for accelerometer
     for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&gyroLpf[i], 1000, GYRO_LPF_CUTOFF_FREQ);
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
+        lpf2pInit(&gyroLpf[i], RATE_MAIN_LOOP, GYRO_LPF_CUTOFF_FREQ);
+        lpf2pInit(&accLpf[i], RATE_MAIN_LOOP, ACCEL_LPF_CUTOFF_FREQ);
     }
 #endif
 
@@ -560,7 +563,7 @@ static void sensorsSetupSlaveRead(void)
     // SMPLRT_DIV is only used for 1kHz internal sampling." Slowest update rate is then 500Hz.
     mpu6050SetSlave4MasterDelay(15); // read slaves at 500Hz = (8000Hz / (1 + 15))
 #else
-    mpu6050SetSlave4MasterDelay(9); // read slaves at 100Hz = (500Hz / (1 + 4))
+    mpu6050SetSlave4MasterDelay(RATE_MAIN_LOOP / RATE_100_HZ - 1); // read slaves at 100Hz
 #endif
 
     mpu6050SetI2CBypassEnabled(false);
@@ -1018,16 +1021,16 @@ void sensorsMpu6050Hmc5883lMs5611SetAccMode(accModes accMode)
         break;
     case ACC_MODE_FLIGHT:
     default:
-        mpu6050SetRate(0);
+        mpu6050SetRate(RATE_1000_HZ / RATE_MAIN_LOOP - 1);
 #ifdef CONFIG_TARGET_ESP32_S2_DRONE_V1_2
         mpu6050SetDLPFMode(MPU6050_DLPF_BW_42);
         for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
+        lpf2pInit(&accLpf[i], RATE_MAIN_LOOP, ACCEL_LPF_CUTOFF_FREQ);
         }
 #else
         mpu6050SetDLPFMode(MPU6050_DLPF_BW_98);
         for (uint8_t i = 0; i < 3; i++) {
-        lpf2pInit(&accLpf[i], 1000, ACCEL_LPF_CUTOFF_FREQ);
+        lpf2pInit(&accLpf[i], RATE_MAIN_LOOP, ACCEL_LPF_CUTOFF_FREQ);
         }
 #endif
         break;

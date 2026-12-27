@@ -22,6 +22,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * stabilizer.h: Stabilizer orchestrator
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Run the main loop at 500 Hz on ESP32-S2
  */
 #ifndef __STABILIZER_TYPES_H__
 #define __STABILIZER_TYPES_H__
@@ -29,6 +32,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "imu_types.h"
+#include "sdkconfig.h"
 //#include "lighthouse_calibration.h"
 
 /* Data structure used by the stabilizer subsystem.
@@ -267,7 +271,12 @@ typedef struct {
 #define RATE_50_HZ 50
 #define RATE_25_HZ 25
 
+#ifdef CONFIG_IDF_TARGET_ESP32S2
+// Without an FPU, reading the IMU and running the loop takes longer than 1 ms
+#define RATE_MAIN_LOOP RATE_500_HZ
+#else
 #define RATE_MAIN_LOOP RATE_1000_HZ
+#endif
 #define ATTITUDE_RATE RATE_500_HZ
 #define POSITION_RATE RATE_100_HZ
 

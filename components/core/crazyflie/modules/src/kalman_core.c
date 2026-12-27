@@ -53,6 +53,9 @@
  * MAJOR CHANGELOG:
  * 2016.06.28, Mike Hamer: Initial version
  * 2019.04.12, Kristoffer Richardsson: Refactored, separated kalman implementation from OS related functionality
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Skip the zero terms in the covariance updates
  */
 
 #include "kalman_core.h"
@@ -215,35 +218,57 @@ void kalmanCoreInit(kalmanCoreData_t* this) {
   outlierFilterReset(&sweepOutlierFilterState, 0);
 }
 
+/**
+ * P = A*P*A'. The A matrices used here are mostly zeros, and the result is symmetric: only the
+ * non-zero terms and one half are computed. This matters on targets without an FPU.
+ */
+static void propagateCovariance(kalmanCoreData_t* this, float A[KC_STATE_DIM][KC_STATE_DIM])
+{
+  NO_DMA_CCM_SAFE_ZERO_INIT static float AP[KC_STATE_DIM][KC_STATE_DIM];
+  uint8_t column[KC_STATE_DIM][KC_STATE_DIM]; // columns of the non-zero elements of each row
+  uint8_t count[KC_STATE_DIM] = {0};
+
+  for (int i=0; i<KC_STATE_DIM; i++) {
+    for (int j=0; j<KC_STATE_DIM; j++) {
+      AP[i][j] = 0;
+      if (A[i][j] != 0.0f) { column[i][count[i]++] = j; }
+    }
+    for (int n=0; n<count[i]; n++) {
+      const int k = column[i][n];
+      for (int j=0; j<KC_STATE_DIM; j++) { AP[i][j] += A[i][k] * this->P[k][j]; }
+    }
+  }
+
+  for (int i=0; i<KC_STATE_DIM; i++) {
+    for (int j=i; j<KC_STATE_DIM; j++) {
+      float p = 0;
+      for (int n=0; n<count[j]; n++) { p += AP[i][column[j][n]] * A[j][column[j][n]]; }
+      this->P[i][j] = this->P[j][i] = p;
+    }
+  }
+}
+
 static void scalarUpdate(kalmanCoreData_t* this, dsp_matrix_instance_f32 *Hm, float error, float stdMeasNoise)
 {
   // The Kalman gain as a column vector
   NO_DMA_CCM_SAFE_ZERO_INIT static float K[KC_STATE_DIM];
-  static dsp_matrix_instance_f32 Km = {KC_STATE_DIM, 1, (float *)K};
 
-  // Temporary matrices for the covariance updates
-  NO_DMA_CCM_SAFE_ZERO_INIT __attribute__((aligned(4))) static float tmpNN1d[KC_STATE_DIM * KC_STATE_DIM];
-  static dsp_matrix_instance_f32 tmpNN1m = {KC_STATE_DIM, KC_STATE_DIM, tmpNN1d};
-
-  NO_DMA_CCM_SAFE_ZERO_INIT __attribute__((aligned(4))) static float tmpNN2d[KC_STATE_DIM * KC_STATE_DIM];
-  static dsp_matrix_instance_f32 tmpNN2m = {KC_STATE_DIM, KC_STATE_DIM, tmpNN2d};
-
-  NO_DMA_CCM_SAFE_ZERO_INIT __attribute__((aligned(4))) static float tmpNN3d[KC_STATE_DIM * KC_STATE_DIM];
-  static dsp_matrix_instance_f32 tmpNN3m = {KC_STATE_DIM, KC_STATE_DIM, tmpNN3d};
-
-  NO_DMA_CCM_SAFE_ZERO_INIT __attribute__((aligned(4))) static float HTd[KC_STATE_DIM * 1];
-  static dsp_matrix_instance_f32 HTm = {KC_STATE_DIM, 1, HTd};
-
-  NO_DMA_CCM_SAFE_ZERO_INIT __attribute__((aligned(4))) static float PHTd[KC_STATE_DIM * 1];
-  static dsp_matrix_instance_f32 PHTm = {KC_STATE_DIM, 1, PHTd};
+  // P*H', which is also the (transposed) H*P since P is symmetric
+  NO_DMA_CCM_SAFE_ZERO_INIT static float PHTd[KC_STATE_DIM];
 
   ASSERT(Hm->numRows == 1);
   ASSERT(Hm->numCols == KC_STATE_DIM);
 
   // ====== INNOVATION COVARIANCE ======
 
-  mat_trans(Hm, &HTm);
-  mat_mult(&this->Pm, &HTm, &PHTm); // PH'
+  // PH'. H only has a few non-zero elements in every measurement model.
+  for (int i=0; i<KC_STATE_DIM; i++) { PHTd[i] = 0; }
+  for (int j=0; j<KC_STATE_DIM; j++) {
+    const float h = Hm->pData[j];
+    if (h != 0.0f) {
+      for (int i=0; i<KC_STATE_DIM; i++) { PHTd[i] += this->P[i][j] * h; }
+    }
+  }
   float R = stdMeasNoise*stdMeasNoise;
   float HPHR = R; // HPH' + R
   for (int i=0; i<KC_STATE_DIM; i++) { // Add the element of HPH' to the above
@@ -260,18 +285,22 @@ static void scalarUpdate(kalmanCoreData_t* this, dsp_matrix_instance_f32 *Hm, fl
   assertStateNotNaN(this);
 
   // ====== COVARIANCE UPDATE ======
-  mat_mult(&Km, Hm, &tmpNN1m); // KH
-  for (int i=0; i<KC_STATE_DIM; i++) { tmpNN1d[KC_STATE_DIM*i+i] -= 1; } // KH - I
-  mat_trans(&tmpNN1m, &tmpNN2m); // (KH - I)'
-  mat_mult(&tmpNN1m, &this->Pm, &tmpNN3m); // (KH - I)*P
-  mat_mult(&tmpNN3m, &tmpNN2m, &this->Pm); // (KH - I)*P*(KH - I)'
-  assertStateNotNaN(this);
-  // add the measurement variance and ensure boundedness and symmetry
+  // Joseph form, (I - KH)*P*(I - KH)' + KRK'. It is kept because the shorter P - K*(PH')' loses all
+  // the precision when P is much larger than R. H is sparse, so no 9x9 matrix product is needed.
+  NO_DMA_CCM_SAFE_ZERO_INIT static float M[KC_STATE_DIM][KC_STATE_DIM]; // (I - KH)*P
+  float MHTd[KC_STATE_DIM] = {0};
+  for (int i=0; i<KC_STATE_DIM; i++) {
+    for (int j=0; j<KC_STATE_DIM; j++) {
+      M[i][j] = this->P[i][j] - K[i]*PHTd[j];
+      if (Hm->pData[j] != 0.0f) { MHTd[i] += M[i][j]*Hm->pData[j]; }
+    }
+  }
+
+  // Also ensure boundedness and symmetry.
   // TODO: Why would it hit these bounds? Needs to be investigated.
   for (int i=0; i<KC_STATE_DIM; i++) {
     for (int j=i; j<KC_STATE_DIM; j++) {
-      float v = K[i] * R * K[j];
-      float p = 0.5f*this->P[i][j] + 0.5f*this->P[j][i] + v; // add measurement noise
+      float p = M[i][j] + (K[i]*R - MHTd[i])*K[j];
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
@@ -654,14 +683,6 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
 
   // The linearized update matrix
   NO_DMA_CCM_SAFE_ZERO_INIT static float A[KC_STATE_DIM][KC_STATE_DIM];
-  static __attribute__((aligned(4))) dsp_matrix_instance_f32 Am = { KC_STATE_DIM, KC_STATE_DIM, (float *)A}; // linearized dynamics for covariance update;
-
-  // Temporary matrices for the covariance updates
-  NO_DMA_CCM_SAFE_ZERO_INIT static float tmpNN1d[KC_STATE_DIM * KC_STATE_DIM];
-  static __attribute__((aligned(4))) dsp_matrix_instance_f32 tmpNN1m = { KC_STATE_DIM, KC_STATE_DIM, tmpNN1d};
-
-  NO_DMA_CCM_SAFE_ZERO_INIT static float tmpNN2d[KC_STATE_DIM * KC_STATE_DIM];
-  static __attribute__((aligned(4))) dsp_matrix_instance_f32 tmpNN2m = { KC_STATE_DIM, KC_STATE_DIM, tmpNN2d};
 
   float dt2 = dt*dt;
 
@@ -765,9 +786,7 @@ void kalmanCorePredict(kalmanCoreData_t* this, float cmdThrust, Axis3f *acc, Axi
 
 
   // ====== COVARIANCE UPDATE ======
-  mat_mult(&Am, &this->Pm, &tmpNN1m); // A P
-  mat_trans(&Am, &tmpNN2m); // A'
-  mat_mult(&tmpNN1m, &tmpNN2m, &this->Pm); // A P A'
+  propagateCovariance(this, A); // A P A'
   // Process noise is added after the return from the prediction step
 
   // ====== PREDICTION STEP ======
@@ -872,17 +891,29 @@ void kalmanCoreAddProcessNoise(kalmanCoreData_t* this, float dt)
 {
   if (dt>0)
   {
-    this->P[KC_STATE_X][KC_STATE_X] += powf(procNoiseAcc_xy*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
-    this->P[KC_STATE_Y][KC_STATE_Y] += powf(procNoiseAcc_xy*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
-    this->P[KC_STATE_Z][KC_STATE_Z] += powf(procNoiseAcc_z*dt*dt + procNoiseVel*dt + procNoisePos, 2);  // add process noise on position
+    // The noise parameters are tuned for one addition per millisecond. Add what those
+    // additions would have accumulated, no matter how often this function is called.
+    const float step = 0.001f;
+    const float steps = dt / step;
 
-    this->P[KC_STATE_PX][KC_STATE_PX] += powf(procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
-    this->P[KC_STATE_PY][KC_STATE_PY] += powf(procNoiseAcc_xy*dt + procNoiseVel, 2); // add process noise on velocity
-    this->P[KC_STATE_PZ][KC_STATE_PZ] += powf(procNoiseAcc_z*dt + procNoiseVel, 2); // add process noise on velocity
+    const float posXY = procNoiseAcc_xy*step*step + procNoiseVel*step + procNoisePos;
+    const float posZ = procNoiseAcc_z*step*step + procNoiseVel*step + procNoisePos;
+    const float velXY = procNoiseAcc_xy*step + procNoiseVel;
+    const float velZ = procNoiseAcc_z*step + procNoiseVel;
+    const float attRP = measNoiseGyro_rollpitch*step + procNoiseAtt;
+    const float attYaw = measNoiseGyro_yaw*step + procNoiseAtt;
 
-    this->P[KC_STATE_D0][KC_STATE_D0] += powf(measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
-    this->P[KC_STATE_D1][KC_STATE_D1] += powf(measNoiseGyro_rollpitch * dt + procNoiseAtt, 2);
-    this->P[KC_STATE_D2][KC_STATE_D2] += powf(measNoiseGyro_yaw * dt + procNoiseAtt, 2);
+    this->P[KC_STATE_X][KC_STATE_X] += steps*posXY*posXY;  // add process noise on position
+    this->P[KC_STATE_Y][KC_STATE_Y] += steps*posXY*posXY;
+    this->P[KC_STATE_Z][KC_STATE_Z] += steps*posZ*posZ;
+
+    this->P[KC_STATE_PX][KC_STATE_PX] += steps*velXY*velXY; // add process noise on velocity
+    this->P[KC_STATE_PY][KC_STATE_PY] += steps*velXY*velXY;
+    this->P[KC_STATE_PZ][KC_STATE_PZ] += steps*velZ*velZ;
+
+    this->P[KC_STATE_D0][KC_STATE_D0] += steps*attRP*attRP;
+    this->P[KC_STATE_D1][KC_STATE_D1] += steps*attRP*attRP;
+    this->P[KC_STATE_D2][KC_STATE_D2] += steps*attYaw*attYaw;
   }
 
   for (int i=0; i<KC_STATE_DIM; i++) {
@@ -907,14 +938,6 @@ void kalmanCoreFinalize(kalmanCoreData_t* this, uint32_t tick)
 {
   // Matrix to rotate the attitude covariances once updated
   NO_DMA_CCM_SAFE_ZERO_INIT static float A[KC_STATE_DIM][KC_STATE_DIM];
-  static dsp_matrix_instance_f32 Am = {KC_STATE_DIM, KC_STATE_DIM, (float *)A};
-
-  // Temporary matrices for the covariance updates
-  NO_DMA_CCM_SAFE_ZERO_INIT static float tmpNN1d[KC_STATE_DIM * KC_STATE_DIM];
-  static dsp_matrix_instance_f32 tmpNN1m = {KC_STATE_DIM, KC_STATE_DIM, tmpNN1d};
-
-  NO_DMA_CCM_SAFE_ZERO_INIT static float tmpNN2d[KC_STATE_DIM * KC_STATE_DIM];
-  static dsp_matrix_instance_f32 tmpNN2m = {KC_STATE_DIM, KC_STATE_DIM, tmpNN2d};
 
   // Incorporate the attitude error (Kalman filter state) with the attitude
   float v0 = this->S[KC_STATE_D0];
@@ -977,9 +1000,7 @@ void kalmanCoreFinalize(kalmanCoreData_t* this, uint32_t tick)
     A[KC_STATE_D2][KC_STATE_D1] = -d0 + d1*d2/2;
     A[KC_STATE_D2][KC_STATE_D2] = 1 - d0*d0/2 - d1*d1/2;
 
-    mat_trans(&Am, &tmpNN1m); // A'
-    mat_mult(&Am, &this->Pm, &tmpNN2m); // AP
-    mat_mult(&tmpNN2m, &tmpNN1m, &this->Pm); //APA'
+    propagateCovariance(this, A); // APA'
   }
 
   // convert the new attitude to a rotation matrix, such that we can rotate body-frame velocity and acc
@@ -1017,6 +1038,19 @@ void kalmanCoreFinalize(kalmanCoreData_t* this, uint32_t tick)
   assertStateNotNaN(this);
 }
 
+void kalmanCoreExternalizeAcc(const kalmanCoreData_t* this, state_t *state, const Axis3f *acc, uint32_t tick)
+{
+  // Accelerometer measurements are in the body frame and need to be rotated to world frame.
+  // Furthermore, the legacy code requires acc.z to be acceleration without gravity.
+  // Finally, note that these accelerations are in Gs, and not in m/s^2, hence - 1 for removing gravity
+  state->acc = (acc_t){
+      .timestamp = tick,
+      .x = this->R[0][0]*acc->x + this->R[0][1]*acc->y + this->R[0][2]*acc->z,
+      .y = this->R[1][0]*acc->x + this->R[1][1]*acc->y + this->R[1][2]*acc->z,
+      .z = this->R[2][0]*acc->x + this->R[2][1]*acc->y + this->R[2][2]*acc->z - 1
+  };
+}
+
 void kalmanCoreExternalizeState(const kalmanCoreData_t* this, state_t *state, const Axis3f *acc, uint32_t tick)
 {
   // position state is already in world frame
@@ -1035,15 +1069,7 @@ void kalmanCoreExternalizeState(const kalmanCoreData_t* this, state_t *state, co
       .z = this->R[2][0]*this->S[KC_STATE_PX] + this->R[2][1]*this->S[KC_STATE_PY] + this->R[2][2]*this->S[KC_STATE_PZ]
   };
 
-  // Accelerometer measurements are in the body frame and need to be rotated to world frame.
-  // Furthermore, the legacy code requires acc.z to be acceleration without gravity.
-  // Finally, note that these accelerations are in Gs, and not in m/s^2, hence - 1 for removing gravity
-  state->acc = (acc_t){
-      .timestamp = tick,
-      .x = this->R[0][0]*acc->x + this->R[0][1]*acc->y + this->R[0][2]*acc->z,
-      .y = this->R[1][0]*acc->x + this->R[1][1]*acc->y + this->R[1][2]*acc->z,
-      .z = this->R[2][0]*acc->x + this->R[2][1]*acc->y + this->R[2][2]*acc->z - 1
-  };
+  kalmanCoreExternalizeAcc(this, state, acc, tick);
 
   // convert the new attitude into Euler YPR
   float yaw = atan2f(2*(this->q[1]*this->q[2]+this->q[0]*this->q[3]) , this->q[0]*this->q[0] + this->q[1]*this->q[1] - this->q[2]*this->q[2] - this->q[3]*this->q[3]);

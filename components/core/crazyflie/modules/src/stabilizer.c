@@ -22,6 +22,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Take the expected loop rate from RATE_MAIN_LOOP
  */
 
 #include <math.h>
@@ -271,12 +274,12 @@ static void stabilizerTask(void* param)
   // Initialize tick to something else then 0
   tick = 1;
 
-  rateSupervisorInit(&rateSupervisorContext, xTaskGetTickCount(), M2T(1000), 997, 1003, 1);
+  rateSupervisorInit(&rateSupervisorContext, xTaskGetTickCount(), M2T(1000), RATE_MAIN_LOOP - 3, RATE_MAIN_LOOP + 3, 1);
 
   DEBUG_PRINTI("Ready to fly.\n");
 
   while(1) {
-    // The sensor should unlock at 1kHz
+    // The sensor should unlock at RATE_MAIN_LOOP
     sensorsWaitDataReady();
 
     if (startPropTest != false) {
