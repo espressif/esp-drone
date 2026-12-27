@@ -262,6 +262,9 @@ static const bool useBaroUpdate = true;
 static const bool useBaroUpdate = false;
 #endif
 
+// Set when the filter is initialized, so that the whole external state is refreshed
+static volatile bool stateWasReset = true;
+
 static void kalmanTask(void* parameters);
 static bool predictStateForward(uint32_t osTick, float dt);
 static bool updateQueuedMeasurments(const Axis3f *gyro, const uint32_t tick);
@@ -396,10 +399,11 @@ static void kalmanTask(void* parameters) {
 
     /**
      * Finally, the internal state is externalized. The accelerometer part is refreshed every round;
-     * the rest, with its trigonometry, only when the state has changed.
+     * the rest, with its trigonometry, only when the state has changed or has been reset.
      */
     xSemaphoreTake(dataMutex, portMAX_DELAY);
-    if (doneUpdate) {
+    if (doneUpdate || stateWasReset) {
+      stateWasReset = false;
       kalmanCoreExternalizeState(&coreData, &taskEstimatorState, &accSnapshot, osTick);
     } else {
       kalmanCoreExternalizeAcc(&coreData, &taskEstimatorState, &accSnapshot, osTick);
@@ -601,6 +605,7 @@ void estimatorKalmanInit(void) {
   xSemaphoreGive(dataMutex);
 
   kalmanCoreInit(&coreData);
+  stateWasReset = true;
 }
 
 static bool appendMeasurement(xQueueHandle queue, void *measurement)

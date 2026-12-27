@@ -55,7 +55,7 @@
  * 2019.04.12, Kristoffer Richardsson: Refactored, separated kalman implementation from OS related functionality
  *
  * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
- * Skip the zero terms in the covariance updates, short form of the scalar update
+ * Skip the zero terms in the covariance updates
  */
 
 #include "kalman_core.h"
@@ -285,13 +285,22 @@ static void scalarUpdate(kalmanCoreData_t* this, dsp_matrix_instance_f32 *Hm, fl
   assertStateNotNaN(this);
 
   // ====== COVARIANCE UPDATE ======
-  // With the optimal gain K = PH'/(HPH' + R), the Joseph form (KH - I)*P*(KH - I)' + KRK'
-  // reduces to P - K*(PH')'. It is the same result without any 9x9 matrix product.
+  // Joseph form, (I - KH)*P*(I - KH)' + KRK'. It is kept because the shorter P - K*(PH')' loses all
+  // the precision when P is much larger than R. H is sparse, so no 9x9 matrix product is needed.
+  NO_DMA_CCM_SAFE_ZERO_INIT static float M[KC_STATE_DIM][KC_STATE_DIM]; // (I - KH)*P
+  float MHTd[KC_STATE_DIM] = {0};
+  for (int i=0; i<KC_STATE_DIM; i++) {
+    for (int j=0; j<KC_STATE_DIM; j++) {
+      M[i][j] = this->P[i][j] - K[i]*PHTd[j];
+      if (Hm->pData[j] != 0.0f) { MHTd[i] += M[i][j]*Hm->pData[j]; }
+    }
+  }
+
   // Also ensure boundedness and symmetry.
   // TODO: Why would it hit these bounds? Needs to be investigated.
   for (int i=0; i<KC_STATE_DIM; i++) {
     for (int j=i; j<KC_STATE_DIM; j++) {
-      float p = 0.5f*(this->P[i][j] + this->P[j][i]) - K[i]*PHTd[j];
+      float p = M[i][j] + (K[i]*R - MHTd[i])*K[j];
       if (isnan(p) || p > MAX_COVARIANCE) {
         this->P[i][j] = this->P[j][i] = MAX_COVARIANCE;
       } else if ( i==j && p < MIN_COVARIANCE ) {
