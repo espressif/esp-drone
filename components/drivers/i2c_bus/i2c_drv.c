@@ -28,10 +28,15 @@
  * start and stop flag is set in CR1 at the same time. So i tried setting the CR1
  * at once with I2C_SENSORS->CR1 = (I2C_CR1_START | I2C_CR1_ACK | I2C_CR1_PE) and the
  * problem is gone. Go figure...
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Release the bus before creating the I2C master
  */
 #include <inttypes.h>
 
+#include "driver/gpio.h"
 #include "esp_err.h"
+#include "esp_rom_sys.h"
 #include "i2c_drv.h"
 #include "config.h"
 #define DEBUG_MODULE "I2CDRV"
@@ -68,6 +73,45 @@ I2cDrv deckBus = {
     .def                = &deckBusDef,
 };
 
+/**
+ * If the chip was reset in the middle of a read, the sensor is still waiting for the rest of the
+ * clocks. It may hold SDA low, or be sending a 1 and look idle, so always send 9 clocks with SDA
+ * released: the sensor reads a NACK and stops. Then send a STOP.
+ */
+static void i2cdrvReleaseBus(const I2cDef *def)
+{
+    const gpio_config_t openDrain = {
+        .pin_bit_mask = (1ULL << def->gpioSCLPin) | (1ULL << def->gpioSDAPin),
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_set_level(def->gpioSCLPin, 1);
+    gpio_set_level(def->gpioSDAPin, 1);
+    gpio_config(&openDrain);
+    esp_rom_delay_us(100);
+
+    const bool heldLow = gpio_get_level(def->gpioSDAPin) == 0;
+    for (int i = 0; i < 9; i++) {
+        gpio_set_level(def->gpioSCLPin, 0);
+        esp_rom_delay_us(5);
+        gpio_set_level(def->gpioSCLPin, 1);
+        esp_rom_delay_us(5);
+    }
+
+    gpio_set_level(def->gpioSCLPin, 0);
+    esp_rom_delay_us(5);
+    gpio_set_level(def->gpioSDAPin, 0);
+    esp_rom_delay_us(5);
+    gpio_set_level(def->gpioSCLPin, 1);
+    esp_rom_delay_us(5);
+    gpio_set_level(def->gpioSDAPin, 1);
+    esp_rom_delay_us(5);
+    if (heldLow) {
+        DEBUG_PRINTW("I2C %d SDA was held low, bus released: %s", def->i2cPort,
+                     gpio_get_level(def->gpioSDAPin) ? "OK" : "FAIL");
+    }
+}
+
 bool i2cdrvInit(I2cDrv *i2c)
 {
     if (i2c == NULL || i2c->def == NULL) {
@@ -82,6 +126,8 @@ bool i2cdrvInit(I2cDrv *i2c)
         DEBUG_PRINTW("I2C %d mutex allocation failed", i2c->def->i2cPort);
         return false;
     }
+
+    i2cdrvReleaseBus(i2c->def);
 
     const i2c_master_bus_config_t busConfig = {
         .i2c_port = i2c->def->i2cPort,
