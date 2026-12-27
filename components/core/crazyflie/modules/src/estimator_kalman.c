@@ -54,6 +54,9 @@
  * 2016.06.28, Mike Hamer: Initial version
  * 2019.04.12, Kristoffer Richardsson: Refactored, separated kalman implementation from OS related functionality
  *
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Add the process noise with each prediction instead of on every loop
  */
 #include <inttypes.h>
 #include "kalman_core.h"
@@ -297,7 +300,6 @@ static void kalmanTask(void* parameters) {
 
   uint32_t lastPrediction = xTaskGetTickCount();
   uint32_t nextPrediction = xTaskGetTickCount();
-  uint32_t lastPNUpdate = xTaskGetTickCount();
   uint32_t nextBaroUpdate = xTaskGetTickCount();
 
   rateSupervisorInit(&rateSupervisorContext, xTaskGetTickCount(), M2T(1000), 99, 101, 1);
@@ -324,6 +326,7 @@ static void kalmanTask(void* parameters) {
     if (osTick >= nextPrediction) { // update at the PREDICT_RATE
       float dt = T2S(osTick - lastPrediction);
       if (predictStateForward(osTick, dt)) {
+        kalmanCoreAddProcessNoise(&coreData, dt);
         lastPrediction = osTick;
         doneUpdate = true;
         STATS_CNT_RATE_EVENT(&predictionCounter);
@@ -333,17 +336,6 @@ static void kalmanTask(void* parameters) {
 
       if (!rateSupervisorValidate(&rateSupervisorContext, T2M(osTick))) {
         DEBUG_PRINT("WARNING: Kalman prediction rate low (%"PRIu32")\n", rateSupervisorLatestCount(&rateSupervisorContext));
-      }
-    }
-
-    /**
-     * Add process noise every loop, rather than every prediction
-     */
-    {
-      float dt = T2S(osTick - lastPNUpdate);
-      if (dt > 0.0f) {
-        kalmanCoreAddProcessNoise(&coreData, dt);
-        lastPNUpdate = osTick;
       }
     }
 
@@ -403,11 +395,15 @@ static void kalmanTask(void* parameters) {
     }
 
     /**
-     * Finally, the internal state is externalized.
-     * This is done every round, since the external state includes some sensor data
+     * Finally, the internal state is externalized. The accelerometer part is refreshed every round;
+     * the rest, with its trigonometry, only when the state has changed.
      */
     xSemaphoreTake(dataMutex, portMAX_DELAY);
-    kalmanCoreExternalizeState(&coreData, &taskEstimatorState, &accSnapshot, osTick);
+    if (doneUpdate) {
+      kalmanCoreExternalizeState(&coreData, &taskEstimatorState, &accSnapshot, osTick);
+    } else {
+      kalmanCoreExternalizeAcc(&coreData, &taskEstimatorState, &accSnapshot, osTick);
+    }
     xSemaphoreGive(dataMutex);
 
     STATS_CNT_RATE_EVENT(&updateCounter);

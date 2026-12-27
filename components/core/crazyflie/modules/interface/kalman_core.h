@@ -49,6 +49,9 @@
       publisher={American Institute of Aeronautics and Astronautics}}
  *
  * ============================================================================
+ *
+ * Modified by Julio Cesar Rodriguez Cervantes (https://github.com/juliordzcer), December 2026:
+ * Add kalmanCoreExternalizeAcc()
  */
 
 #ifndef __KALMAN_CORE_H__
@@ -145,6 +148,9 @@ void kalmanCoreFinalize(kalmanCoreData_t* this, uint32_t tick);
 
 /*  - Externalization to move the filter's internal state into the external state expected by other modules */
 void kalmanCoreExternalizeState(const kalmanCoreData_t* this, state_t *state, const Axis3f *acc, uint32_t tick);
+
+/*  - Refresh only the acceleration part of the external state */
+void kalmanCoreExternalizeAcc(const kalmanCoreData_t* this, state_t *state, const Axis3f *acc, uint32_t tick);
 
 void kalmanCoreDecoupleXY(kalmanCoreData_t* this);
 
